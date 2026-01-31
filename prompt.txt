@@ -1,0 +1,1808 @@
+下面给你一个**“全都加上”的完整可落地方案**：
+✅ 前台服务持续采音（Android 14+ 麦克风 FGS 合规）
+✅ 实时检测（规则法 + TFLite 模型法二选一，可在设置切换）
+✅ **事件前后音频片段保存**（pre-roll / post-roll，WAV）
+✅ 事件列表 + **回放**
+✅ Room 数据库存事件/睡眠会话（session）
+✅ DataStore 设置页（灵敏度、模式、保存片段、阈值、前后缓冲等）
+✅ 图表页（本次会话按小时分布 + 近7天趋势）
+✅ 隐私提示（本地处理/是否保存录音由用户控制）
+
+> 说明：鼾声检测不是医疗诊断；任何结果仅供参考。
+
+---
+
+# 0) 关键系统规则（你必须这样做）
+
+* Android 14（API 34）开始：**每个前台服务必须声明类型**，并申请对应的前台服务权限；麦克风类型需要：
+  `android:foregroundServiceType="microphone"` + `FOREGROUND_SERVICE_MICROPHONE` + 运行时 `RECORD_AUDIO`。([Android Developers][1])
+* Android 13（API 33）开始：通知权限 `POST_NOTIFICATIONS` 是运行时权限；系统也说明**启动前台服务不强制要先拿到该权限**，但你仍要提供通知。([Android Developers][2])
+* TFLite：模型文件建议放 assets 并设置 `noCompress "tflite"`。([TensorFlow][3])
+
+---
+
+# 1) 你要创建的工程与文件结构
+
+用 Android Studio 新建：**Empty Compose Activity**（Kotlin，Compose，minSdk 26+ 建议）。
+
+包名示例：`com.example.snoredetector`
+
+建议文件结构（你可以照抄）：
+
+```
+com.example.snoredetector
+  SnoreApp.kt
+  AppGraph.kt
+
+  data/
+    SettingsStore.kt
+    Settings.kt
+    db/
+      Entities.kt
+      Dao.kt
+      SnoreDatabase.kt
+      Repo.kt
+
+  audio/
+    AudioSource.kt
+    PcmRingBuffer.kt
+    WavWriter.kt
+    ClipRecorder.kt
+
+  detect/
+    Filters.kt
+    FeatureExtractor.kt
+    FrameScorer.kt
+    RuleScorer.kt
+    Segmenter.kt
+    TfliteClassifier.kt
+
+  service/
+    SnoreService.kt
+    Notif.kt
+
+  ui/
+    MainActivity.kt
+    Nav.kt
+    screens/
+      HomeScreen.kt
+      EventsScreen.kt
+      ChartsScreen.kt
+      SettingsScreen.kt
+    vm/
+      HomeVm.kt
+      EventsVm.kt
+      ChartsVm.kt
+      SettingsVm.kt
+    player/
+      AudioPlayer.kt
+```
+
+---
+
+# 2) AndroidManifest.xml（权限 + 服务声明）
+
+把以下内容合并到你的 `AndroidManifest.xml`：
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name=".SnoreApp"
+        android:allowBackup="true"
+        android:supportsRtl="true">
+
+        <service
+            android:name=".service.SnoreService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+    </application>
+</manifest>
+```
+
+> `foregroundServiceType="microphone"` 与权限要求见官方“前台服务类型”文档。([Android Developers][1])
+
+---
+
+# 3) build.gradle(:app) 依赖（Room / DataStore / Navigation / TFLite）
+
+在 `app/build.gradle` 添加（版本你可按项目统一管理；这里给出常用稳定版本组合）：
+
+```gradle
+plugins {
+    id 'kotlin-kapt'
+}
+
+android {
+    // TFLite 模型建议不压缩
+    aaptOptions {
+        noCompress "tflite"
+    }
+}
+
+dependencies {
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
+
+    // Compose Navigation
+    implementation "androidx.navigation:navigation-compose:2.7.7"
+
+    // ViewModel
+    implementation "androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0"
+
+    // DataStore
+    implementation "androidx.datastore:datastore-preferences:1.1.1"
+
+    // Room
+    implementation "androidx.room:room-runtime:2.6.1"
+    kapt "androidx.room:room-compiler:2.6.1"
+    implementation "androidx.room:room-ktx:2.6.1"
+
+    // TFLite（你也可以只用 lite，不用 support）
+    implementation "org.tensorflow:tensorflow-lite:2.14.0"
+    implementation "org.tensorflow:tensorflow-lite-support:0.4.4"
+}
+```
+
+TFLite 放 assets 的建议做法见 TensorFlow Lite Support 文档。([TensorFlow][3])
+
+---
+
+# 4) TFLite 模型文件（可选但已集成）
+
+把你的模型放到：
+
+```
+app/src/main/assets/snore_model.tflite
+```
+
+本实现默认假设模型输入/输出为：
+
+* 输入：`float32 [1, 16000]`（1秒、16kHz、归一化波形）
+* 输出：`float32 [1, 1]`（鼾声概率）
+
+如果你的模型不同（例如 log-mel），你只要改 `TfliteClassifier.kt` 的预处理即可。
+
+> 没有模型也没关系：设置里选“规则检测”，照样工作。
+
+---
+
+# 5) 直接可用的完整代码
+
+下面按文件路径给你“能拼成一个完整 App”的代码。
+你把这些文件逐个创建并粘贴即可。
+
+---
+
+## 5.1 SnoreApp.kt
+
+```kotlin
+package com.example.snoredetector
+
+import android.app.Application
+
+class SnoreApp : Application() {
+    lateinit var graph: AppGraph
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        graph = AppGraph(this)
+    }
+}
+```
+
+---
+
+## 5.2 AppGraph.kt
+
+```kotlin
+package com.example.snoredetector
+
+import android.content.Context
+import com.example.snoredetector.data.SettingsStore
+import com.example.snoredetector.data.db.SnoreDatabase
+import com.example.snoredetector.data.db.SnoreRepository
+
+class AppGraph(appContext: Context) {
+    private val context = appContext.applicationContext
+
+    val settingsStore = SettingsStore(context)
+    val db = SnoreDatabase.build(context)
+    val repo = SnoreRepository(db.dao())
+}
+```
+
+---
+
+# 6) DataStore 设置
+
+## 6.1 data/Settings.kt
+
+```kotlin
+package com.example.snoredetector.data
+
+enum class DetectionMode { RULE, TFLITE }
+
+data class DetectorSettings(
+    val mode: DetectionMode = DetectionMode.RULE,
+    val sensitivity: Float = 0.55f,          // 0..1（越大越灵敏）
+    val saveClips: Boolean = true,
+    val preRollSec: Int = 2,
+    val postRollSec: Int = 2,
+    val tfliteThreshold: Float = 0.60f,      // 模型概率阈值
+    val sampleRate: Int = 16000
+)
+```
+
+## 6.2 data/SettingsStore.kt
+
+```kotlin
+package com.example.snoredetector.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.ds by preferencesDataStore("snore_settings")
+
+class SettingsStore(private val context: Context) {
+
+    private object Keys {
+        val MODE = stringPreferencesKey("mode")
+        val SENS = floatPreferencesKey("sensitivity")
+        val SAVE = booleanPreferencesKey("save_clips")
+        val PRE = intPreferencesKey("pre_roll_sec")
+        val POST = intPreferencesKey("post_roll_sec")
+        val TH = floatPreferencesKey("tflite_threshold")
+        val SR = intPreferencesKey("sample_rate")
+    }
+
+    val settingsFlow: Flow<DetectorSettings> = context.ds.data.map { p ->
+        DetectorSettings(
+            mode = runCatching { DetectionMode.valueOf(p[Keys.MODE] ?: DetectionMode.RULE.name) }
+                .getOrElse { DetectionMode.RULE },
+            sensitivity = p[Keys.SENS] ?: 0.55f,
+            saveClips = p[Keys.SAVE] ?: true,
+            preRollSec = p[Keys.PRE] ?: 2,
+            postRollSec = p[Keys.POST] ?: 2,
+            tfliteThreshold = p[Keys.TH] ?: 0.60f,
+            sampleRate = p[Keys.SR] ?: 16000
+        )
+    }
+
+    suspend fun updateMode(mode: DetectionMode) {
+        context.ds.edit { it[Keys.MODE] = mode.name }
+    }
+
+    suspend fun updateSensitivity(v: Float) {
+        context.ds.edit { it[Keys.SENS] = v.coerceIn(0f, 1f) }
+    }
+
+    suspend fun updateSaveClips(v: Boolean) {
+        context.ds.edit { it[Keys.SAVE] = v }
+    }
+
+    suspend fun updatePreRoll(sec: Int) {
+        context.ds.edit { it[Keys.PRE] = sec.coerceIn(0, 10) }
+    }
+
+    suspend fun updatePostRoll(sec: Int) {
+        context.ds.edit { it[Keys.POST] = sec.coerceIn(0, 10) }
+    }
+
+    suspend fun updateTfliteThreshold(v: Float) {
+        context.ds.edit { it[Keys.TH] = v.coerceIn(0f, 1f) }
+    }
+
+    suspend fun updateSampleRate(sr: Int) {
+        context.ds.edit { it[Keys.SR] = sr }
+    }
+}
+```
+
+---
+
+# 7) Room 数据库（Session + Event + 统计）
+
+## 7.1 data/db/Entities.kt
+
+```kotlin
+package com.example.snoredetector.data.db
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "sleep_sessions")
+data class SleepSessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val startTimeMs: Long,
+    val endTimeMs: Long? = null
+)
+
+@Entity(tableName = "snore_events")
+data class SnoreEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val durationMs: Long,
+    val peakLowRms: Double,
+    val score: Double?,          // 规则法可为空或放入规则分数；TFLite 放概率
+    val audioPath: String?       // WAV 路径（用户可关闭保存）
+)
+
+data class HourStat(
+    val hour: Int,
+    val count: Int,
+    val totalDurationMs: Long
+)
+
+data class DayStat(
+    val date: String,
+    val count: Int,
+    val totalDurationMs: Long
+)
+```
+
+## 7.2 data/db/Dao.kt
+
+```kotlin
+package com.example.snoredetector.data.db
+
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface SnoreDao {
+
+    // ----- Session -----
+    @Insert
+    suspend fun insertSession(e: SleepSessionEntity): Long
+
+    @Query("UPDATE sleep_sessions SET endTimeMs = :endMs WHERE id = :sessionId")
+    suspend fun endSession(sessionId: Long, endMs: Long)
+
+    @Query("SELECT * FROM sleep_sessions ORDER BY startTimeMs DESC LIMIT 1")
+    fun latestSessionFlow(): Flow<SleepSessionEntity?>
+
+    @Query("SELECT * FROM sleep_sessions WHERE endTimeMs IS NULL ORDER BY startTimeMs DESC LIMIT 1")
+    suspend fun getOpenSession(): SleepSessionEntity?
+
+    // ----- Events -----
+    @Insert
+    suspend fun insertEvent(e: SnoreEventEntity): Long
+
+    @Query("SELECT * FROM snore_events WHERE sessionId = :sessionId ORDER BY startTimeMs DESC")
+    fun eventsBySessionFlow(sessionId: Long): Flow<List<SnoreEventEntity>>
+
+    @Query("SELECT * FROM snore_events ORDER BY startTimeMs DESC LIMIT :limit")
+    fun latestEventsFlow(limit: Int = 200): Flow<List<SnoreEventEntity>>
+
+    @Query("""
+        SELECT 
+          CAST(strftime('%H', startTimeMs/1000, 'unixepoch', 'localtime') AS INTEGER) AS hour,
+          COUNT(*) AS count,
+          COALESCE(SUM(durationMs), 0) AS totalDurationMs
+        FROM snore_events
+        WHERE sessionId = :sessionId
+        GROUP BY hour
+        ORDER BY hour
+    """)
+    fun hourStatsForSessionFlow(sessionId: Long): Flow<List<HourStat>>
+
+    @Query("""
+        SELECT 
+          strftime('%Y-%m-%d', startTimeMs/1000, 'unixepoch', 'localtime') AS date,
+          COUNT(*) AS count,
+          COALESCE(SUM(durationMs), 0) AS totalDurationMs
+        FROM snore_events
+        WHERE startTimeMs BETWEEN :fromMs AND :toMs
+        GROUP BY date
+        ORDER BY date
+    """)
+    fun dayStatsBetweenFlow(fromMs: Long, toMs: Long): Flow<List<DayStat>>
+}
+```
+
+## 7.3 data/db/SnoreDatabase.kt
+
+```kotlin
+package com.example.snoredetector.data.db
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+
+@Database(
+    entities = [SleepSessionEntity::class, SnoreEventEntity::class],
+    version = 1,
+    exportSchema = false
+)
+abstract class SnoreDatabase : RoomDatabase() {
+    abstract fun dao(): SnoreDao
+
+    companion object {
+        fun build(context: Context): SnoreDatabase =
+            Room.databaseBuilder(context, SnoreDatabase::class.java, "snore.db")
+                .fallbackToDestructiveMigration()
+                .build()
+    }
+}
+```
+
+## 7.4 data/db/Repo.kt
+
+```kotlin
+package com.example.snoredetector.data.db
+
+import kotlinx.coroutines.flow.Flow
+
+class SnoreRepository(private val dao: SnoreDao) {
+
+    fun latestSessionFlow(): Flow<SleepSessionEntity?> = dao.latestSessionFlow()
+    fun latestEventsFlow(limit: Int = 200): Flow<List<SnoreEventEntity>> = dao.latestEventsFlow(limit)
+
+    fun eventsBySessionFlow(sessionId: Long): Flow<List<SnoreEventEntity>> =
+        dao.eventsBySessionFlow(sessionId)
+
+    fun hourStatsForSessionFlow(sessionId: Long): Flow<List<HourStat>> =
+        dao.hourStatsForSessionFlow(sessionId)
+
+    fun dayStatsBetweenFlow(fromMs: Long, toMs: Long): Flow<List<DayStat>> =
+        dao.dayStatsBetweenFlow(fromMs, toMs)
+
+    suspend fun ensureNewSession(startMs: Long): Long {
+        // 如果已有未结束 session，就复用
+        val open = dao.getOpenSession()
+        if (open != null) return open.id
+        return dao.insertSession(SleepSessionEntity(startTimeMs = startMs))
+    }
+
+    suspend fun endSession(sessionId: Long, endMs: Long) = dao.endSession(sessionId, endMs)
+
+    suspend fun insertEvent(e: SnoreEventEntity) = dao.insertEvent(e)
+}
+```
+
+---
+
+# 8) 音频采集 + 环形缓冲 + WAV 保存
+
+## 8.1 audio/PcmRingBuffer.kt
+
+```kotlin
+package com.example.snoredetector.audio
+
+class PcmRingBuffer(capacitySamples: Int) {
+    private val buf = ShortArray(capacitySamples)
+    private var writePos = 0
+    private var size = 0
+
+    fun write(input: ShortArray, len: Int = input.size) {
+        var i = 0
+        while (i < len) {
+            buf[writePos] = input[i]
+            writePos = (writePos + 1) % buf.size
+            size = (size + 1).coerceAtMost(buf.size)
+            i++
+        }
+    }
+
+    fun snapshotLast(samples: Int): ShortArray {
+        val n = samples.coerceAtMost(size).coerceAtLeast(0)
+        val out = ShortArray(n)
+        val start = (writePos - n + buf.size) % buf.size
+        for (i in 0 until n) {
+            out[i] = buf[(start + i) % buf.size]
+        }
+        return out
+    }
+}
+```
+
+## 8.2 audio/WavWriter.kt
+
+```kotlin
+package com.example.snoredetector.audio
+
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+object WavWriter {
+
+    fun write16BitMono(
+        file: File,
+        pcm: ShortArray,
+        sampleRate: Int
+    ) {
+        FileOutputStream(file).use { fos ->
+            val byteRate = sampleRate * 2 // mono * 16-bit
+            val dataSize = pcm.size * 2
+            val riffSize = 36 + dataSize
+
+            fos.write("RIFF".toByteArray())
+            fos.write(intLE(riffSize))
+            fos.write("WAVE".toByteArray())
+
+            fos.write("fmt ".toByteArray())
+            fos.write(intLE(16))           // Subchunk1Size
+            fos.write(shortLE(1))          // PCM
+            fos.write(shortLE(1))          // Mono
+            fos.write(intLE(sampleRate))
+            fos.write(intLE(byteRate))
+            fos.write(shortLE(2))          // BlockAlign
+            fos.write(shortLE(16))         // BitsPerSample
+
+            fos.write("data".toByteArray())
+            fos.write(intLE(dataSize))
+
+            // PCM data
+            val bb = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN)
+            for (s in pcm) bb.putShort(s)
+            fos.write(bb.array())
+        }
+    }
+
+    private fun intLE(v: Int): ByteArray =
+        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+
+    private fun shortLE(v: Int): ByteArray =
+        ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+}
+```
+
+## 8.3 audio/ClipRecorder.kt（pre/post-roll 片段收集）
+
+```kotlin
+package com.example.snoredetector.audio
+
+import kotlin.math.max
+
+class ClipRecorder(
+    private val sampleRate: Int,
+    private val preRollSec: Int,
+    private val postRollSec: Int
+) {
+    data class Payload(
+        val startMs: Long,
+        val endMs: Long,
+        val pcm: ShortArray
+    )
+
+    private var active = false
+    private var ended = false
+    private var startMs: Long = 0
+    private var endMs: Long = 0
+
+    private var postRemainingSamples = 0
+    private val chunks = ArrayList<ShortArray>(64)
+    private var totalSamples = 0
+
+    fun onSnoreStart(preRoll: ShortArray, startMs: Long) {
+        if (active) return
+        this.active = true
+        this.ended = false
+        this.startMs = startMs
+        this.totalSamples = 0
+        this.chunks.clear()
+
+        append(preRoll)
+    }
+
+    fun onFrame(frame: ShortArray) {
+        if (!active) return
+        append(frame)
+
+        if (ended) {
+            postRemainingSamples = max(0, postRemainingSamples - frame.size)
+        }
+    }
+
+    fun onSnoreEnd(endMs: Long) {
+        if (!active || ended) return
+        this.ended = true
+        this.endMs = endMs
+        postRemainingSamples = postRollSec * sampleRate
+    }
+
+    fun finishIfReady(): Payload? {
+        if (!active) return null
+        if (!ended) return null
+        if (postRemainingSamples > 0) return null
+
+        val out = ShortArray(totalSamples)
+        var pos = 0
+        for (c in chunks) {
+            c.copyInto(out, destinationOffset = pos)
+            pos += c.size
+        }
+
+        val payload = Payload(startMs = startMs, endMs = endMs, pcm = out)
+
+        // reset
+        active = false
+        ended = false
+        chunks.clear()
+        totalSamples = 0
+        postRemainingSamples = 0
+
+        return payload
+    }
+
+    private fun append(a: ShortArray) {
+        if (a.isEmpty()) return
+        chunks.add(a.copyOf())
+        totalSamples += a.size
+    }
+}
+```
+
+## 8.4 audio/AudioSource.kt（AudioRecord 简化封装）
+
+```kotlin
+package com.example.snoredetector.audio
+
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import kotlin.math.max
+
+class AudioSource(
+    val sampleRate: Int,
+    val frameSize: Int
+) {
+    private var record: AudioRecord? = null
+
+    fun start(): Boolean {
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufSize = max(minBuf, frameSize * 2) * 2
+
+        // UNPROCESSED 更接近原始音频（不保证所有机型都支持）
+        val source = MediaRecorder.AudioSource.UNPROCESSED
+
+        record = AudioRecord(
+            source,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufSize
+        )
+
+        if (record?.state != AudioRecord.STATE_INITIALIZED) return false
+        record?.startRecording()
+        return true
+    }
+
+    fun readFrame(out: ShortArray): Int {
+        val r = record ?: return -1
+        return r.read(out, 0, out.size)
+    }
+
+    fun stop() {
+        try { record?.stop() } catch (_: Throwable) {}
+        record?.release()
+        record = null
+    }
+}
+```
+
+---
+
+# 9) 检测：规则法 + TFLite（可切换）
+
+## 9.1 detect/Filters.kt
+
+```kotlin
+package com.example.snoredetector.detect
+
+import kotlin.math.PI
+
+class OnePoleLowPass(cutoffHz: Double, sampleRate: Int) {
+    private val dt = 1.0 / sampleRate
+    private val rc = 1.0 / (2.0 * PI * cutoffHz)
+    private val alpha = dt / (rc + dt)
+    private var y = 0.0
+    fun process(x: Double): Double {
+        y = y + alpha * (x - y)
+        return y
+    }
+}
+
+class OnePoleHighPass(cutoffHz: Double, sampleRate: Int) {
+    private val dt = 1.0 / sampleRate
+    private val rc = 1.0 / (2.0 * PI * cutoffHz)
+    private val alpha = rc / (rc + dt)
+    private var y = 0.0
+    private var xPrev = 0.0
+    fun process(x: Double): Double {
+        y = alpha * (y + x - xPrev)
+        xPrev = x
+        return y
+    }
+}
+
+class BandPass(lowCutHz: Double, highCutHz: Double, sampleRate: Int) {
+    private val hp = OnePoleHighPass(lowCutHz, sampleRate)
+    private val lp = OnePoleLowPass(highCutHz, sampleRate)
+    fun process(x: Double): Double = lp.process(hp.process(x))
+}
+```
+
+## 9.2 detect/FeatureExtractor.kt（低频/中频 RMS）
+
+```kotlin
+package com.example.snoredetector.detect
+
+import kotlin.math.sqrt
+
+data class FrameFeatures(
+    val lowRms: Double,
+    val midRms: Double
+)
+
+class FeatureExtractor(sampleRate: Int) {
+    private val low = BandPass(80.0, 500.0, sampleRate)
+    private val mid = BandPass(500.0, 2000.0, sampleRate)
+
+    fun extract(frame: ShortArray): FrameFeatures {
+        var lowSum = 0.0
+        var midSum = 0.0
+        for (s in frame) {
+            val x = s.toDouble() / 32768.0
+            val l = low.process(x)
+            val m = mid.process(x)
+            lowSum += l * l
+            midSum += m * m
+        }
+        return FrameFeatures(
+            lowRms = sqrt(lowSum / frame.size),
+            midRms = sqrt(midSum / frame.size)
+        )
+    }
+}
+```
+
+## 9.3 detect/FrameScorer.kt（统一接口）
+
+```kotlin
+package com.example.snoredetector.detect
+
+interface FrameScorer {
+    /**
+     * @return 0..1 分数（越接近 1 越像鼾声）
+     */
+    fun score(frame: ShortArray, features: FrameFeatures): Double
+    fun close() {}
+}
+```
+
+## 9.4 detect/RuleScorer.kt（规则评分：自适应噪声门限 + 比例抑制）
+
+```kotlin
+package com.example.snoredetector.detect
+
+import kotlin.math.max
+import kotlin.math.min
+
+class RuleScorer(
+    private val sensitivity: Float
+) : FrameScorer {
+
+    // 噪声底（低频 RMS）
+    private var noise = 0.0
+
+    // 灵敏度映射：越灵敏 -> 阈值因子越小
+    private val factor: Double = (6.0 - 3.0 * sensitivity).coerceIn(2.5, 6.0)
+    private val minRatio: Double = (1.35 - 0.25 * sensitivity).coerceIn(1.05, 1.35)
+    private val noiseAlpha: Double = 0.005
+
+    override fun score(frame: ShortArray, features: FrameFeatures): Double {
+        val low = features.lowRms
+        val mid = features.midRms
+        if (noise <= 0.0) noise = low
+
+        val ratio = low / (mid + 1e-9)
+        val thr = noise * factor
+
+        val raw = when {
+            low <= thr -> 0.0
+            ratio <= minRatio -> 0.0
+            else -> {
+                // 超过阈值越多分数越高
+                val a = (low - thr) / (thr + 1e-9)
+                val b = (ratio - minRatio) / (minRatio + 1e-9)
+                min(1.0, max(0.0, 0.7 * a + 0.3 * b))
+            }
+        }
+
+        // 非鼾声时更新噪声底
+        if (raw < 0.2) {
+            noise = (1.0 - noiseAlpha) * noise + noiseAlpha * low
+        }
+
+        return raw
+    }
+}
+```
+
+## 9.5 detect/Segmenter.kt（迟滞 + 最短时长，输出 start/end）
+
+```kotlin
+package com.example.snoredetector.detect
+
+import kotlin.math.max
+
+data class SnoreEventLite(
+    val startMs: Long,
+    val endMs: Long,
+    val peakLowRms: Double,
+    val peakScore: Double
+) {
+    val durationMs: Long get() = endMs - startMs
+}
+
+class Segmenter(
+    private val sampleRate: Int,
+    private val frameSize: Int,
+    private val sensitivity: Float
+) {
+    private val frameMs = (frameSize * 1000L) / sampleRate
+
+    // 越灵敏 -> 更容易触发、更慢结束
+    private val onNeed = (5 - (3 * sensitivity)).toInt().coerceIn(2, 6)
+    private val offNeed = (10 - (4 * sensitivity)).toInt().coerceIn(6, 14)
+    private val startThreshold = (0.60 - 0.20 * sensitivity).coerceIn(0.35, 0.60)
+    private val stopThreshold = (0.35 - 0.10 * sensitivity).coerceIn(0.20, 0.35)
+    private val minDurationMs = (350L - (150L * sensitivity).toLong()).coerceIn(200L, 350L)
+
+    private var inSnore = false
+    private var onCnt = 0
+    private var offCnt = 0
+
+    private var startMs: Long = 0
+    private var peakLow = 0.0
+    private var peakScore = 0.0
+
+    /**
+     * @return Pair(started?, endedEvent?)
+     */
+    fun update(score: Double, lowRms: Double, nowMs: Long): Pair<Boolean, SnoreEventLite?> {
+        if (!inSnore) {
+            if (score >= startThreshold) onCnt++ else onCnt = 0
+
+            if (onCnt >= onNeed) {
+                inSnore = true
+                offCnt = 0
+                peakLow = lowRms
+                peakScore = score
+                startMs = nowMs - frameMs * onCnt
+                return true to null
+            }
+            return false to null
+        } else {
+            peakLow = max(peakLow, lowRms)
+            peakScore = max(peakScore, score)
+
+            if (score <= stopThreshold) offCnt++ else offCnt = 0
+
+            if (offCnt >= offNeed) {
+                inSnore = false
+                onCnt = 0
+                val end = nowMs
+                val ev = SnoreEventLite(startMs, end, peakLow, peakScore)
+                return false to if (ev.durationMs >= minDurationMs) ev else null
+            }
+            return false to null
+        }
+    }
+}
+```
+
+## 9.6 detect/TfliteClassifier.kt（模型评分器）
+
+```kotlin
+package com.example.snoredetector.detect
+
+import android.content.Context
+import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.support.common.FileUtil
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class TfliteClassifier(
+    context: Context,
+    private val threshold: Float
+) : FrameScorer {
+
+    private var interpreter: Interpreter? = null
+
+    init {
+        runCatching {
+            val model = FileUtil.loadMappedFile(context, "snore_model.tflite")
+            val opt = Interpreter.Options().apply { setNumThreads(2) }
+            interpreter = Interpreter(model, opt)
+        }
+    }
+
+    override fun score(frame: ShortArray, features: FrameFeatures): Double {
+        // 这里不直接用 frame（通常 frame 太短）
+        // 真正使用时：服务里会给它喂“1秒窗口”的数据（见 SnoreService）
+        // 所以这里返回 0，避免误用
+        return 0.0
+    }
+
+    fun scoreWindow1s(window: FloatArray): Double {
+        val itp = interpreter ?: return 0.0
+
+        // 输入：float32 [1,16000]
+        val input = ByteBuffer.allocateDirect(4 * window.size).order(ByteOrder.nativeOrder())
+        for (v in window) input.putFloat(v)
+        input.rewind()
+
+        val output = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+        itp.run(input, output)
+        output.rewind()
+        val p = output.float.toDouble()
+        return p.coerceIn(0.0, 1.0)
+    }
+
+    fun isAvailable(): Boolean = interpreter != null
+
+    override fun close() {
+        interpreter?.close()
+        interpreter = null
+    }
+}
+```
+
+---
+
+# 10) 前台服务（采音 + 检测 + 保存片段 + 写 DB）
+
+## 10.1 service/Notif.kt
+
+```kotlin
+package com.example.snoredetector.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import com.example.snoredetector.R
+
+object Notif {
+    const val CHANNEL_ID = "snore_detect"
+    const val NOTIF_ID = 1001
+
+    fun ensureChannel(ctx: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        mgr.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "鼾声检测", NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    fun buildRunning(ctx: Context, content: String): Notification {
+        val stop = Intent(ctx, SnoreService::class.java).apply { action = SnoreService.ACTION_STOP }
+        val pi = PendingIntent.getService(
+            ctx,
+            1,
+            stop,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("鼾声检测运行中")
+            .setContentText(content)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "停止", pi)
+            .build()
+    }
+}
+```
+
+> 如果你没有自定义图标，先用系统图标即可（上面用了 `android.R.drawable...`）。
+
+## 10.2 service/SnoreService.kt
+
+```kotlin
+package com.example.snoredetector.service
+
+import android.Manifest
+import android.app.Service
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.IBinder
+import androidx.core.content.ContextCompat
+import com.example.snoredetector.SnoreApp
+import com.example.snoredetector.audio.*
+import com.example.snoredetector.data.DetectionMode
+import com.example.snoredetector.data.db.SnoreEventEntity
+import com.example.snoredetector.detect.*
+import kotlinx.coroutines.*
+import java.io.File
+import kotlin.math.max
+
+class SnoreService : Service() {
+
+    companion object {
+        const val ACTION_START = "snore.START"
+        const val ACTION_STOP = "snore.STOP"
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private var job: Job? = null
+    private var sessionId: Long = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> startWork()
+            ACTION_STOP -> stopWork()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startWork() {
+        if (job != null) return
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            stopSelf()
+            return
+        }
+
+        Notif.ensureChannel(this)
+        val n = Notif.buildRunning(this, "正在监听…")
+        startForegroundCompat(n)
+
+        val app = application as SnoreApp
+        val repo = app.graph.repo
+        val settingsStore = app.graph.settingsStore
+
+        job = scope.launch {
+            val settings = settingsStore.settingsFlow.first()
+
+            val sampleRate = settings.sampleRate
+            val frameSize = 1024
+            val src = AudioSource(sampleRate, frameSize)
+
+            if (!src.start()) {
+                stopWork()
+                return@launch
+            }
+
+            val now = System.currentTimeMillis()
+            sessionId = repo.ensureNewSession(now)
+
+            val extractor = FeatureExtractor(sampleRate)
+            val scorer: FrameScorer
+            val tflite = TfliteClassifier(this@SnoreService, settings.tfliteThreshold)
+            val useTflite = (settings.mode == DetectionMode.TFLITE) && tflite.isAvailable()
+
+            scorer = if (useTflite) tflite else RuleScorer(settings.sensitivity)
+
+            val segmenter = Segmenter(sampleRate, frameSize, settings.sensitivity)
+
+            val ringSec = max(10, settings.preRollSec + settings.postRollSec + 3)
+            val ring = PcmRingBuffer(ringSec * sampleRate)
+
+            val clipRecorder = ClipRecorder(
+                sampleRate = sampleRate,
+                preRollSec = settings.preRollSec,
+                postRollSec = settings.postRollSec
+            )
+
+            val clipsDir = File(getExternalFilesDir(null), "snore_clips").apply { mkdirs() }
+
+            val frame = ShortArray(frameSize)
+            var peakLowForCurrent = 0.0
+
+            while (isActive) {
+                val r = src.readFrame(frame)
+                if (r <= 0) continue
+
+                val nowMs = System.currentTimeMillis()
+
+                // 写入环形缓冲（用于 pre-roll）
+                ring.write(frame)
+
+                val feats = extractor.extract(frame)
+
+                // 分数：规则 or TFLite
+                val score = if (useTflite) {
+                    // 取 1 秒窗口给模型
+                    val win = ring.snapshotLast(sampleRate) // 1s
+                    val floats = FloatArray(win.size) { i -> win[i] / 32768.0f }
+                    (tflite.scoreWindow1s(floats))
+                } else {
+                    scorer.score(frame, feats)
+                }
+
+                peakLowForCurrent = max(peakLowForCurrent, feats.lowRms)
+
+                val (started, ended) = segmenter.update(score, feats.lowRms, nowMs)
+
+                if (started) {
+                    peakLowForCurrent = feats.lowRms
+                    if (settings.saveClips) {
+                        val pre = ring.snapshotLast(settings.preRollSec * sampleRate)
+                        clipRecorder.onSnoreStart(preRoll = pre, startMs = nowMs)
+                    }
+                }
+
+                // 收集音频（事件期间 + post-roll）
+                if (settings.saveClips) {
+                    clipRecorder.onFrame(frame)
+                }
+
+                if (ended != null) {
+                    if (settings.saveClips) {
+                        clipRecorder.onSnoreEnd(ended.endMs)
+                    } else {
+                        // 不保存片段，也要入库
+                        repo.insertEvent(
+                            SnoreEventEntity(
+                                sessionId = sessionId,
+                                startTimeMs = ended.startMs,
+                                endTimeMs = ended.endMs,
+                                durationMs = ended.durationMs,
+                                peakLowRms = ended.peakLowRms,
+                                score = ended.peakScore,
+                                audioPath = null
+                            )
+                        )
+                    }
+                }
+
+                // 如果 post-roll 收集完了，就写 WAV 并入库（IO 线程）
+                val payload = if (settings.saveClips) clipRecorder.finishIfReady() else null
+                if (payload != null) {
+                    val fileName = "snore_${payload.startMs}_${payload.endMs}.wav"
+                    val out = File(clipsDir, fileName)
+
+                    val start = payload.startMs
+                    val end = payload.endMs
+                    val pcm = payload.pcm
+                    val peakLow = peakLowForCurrent
+
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            WavWriter.write16BitMono(out, pcm, sampleRate)
+                        }
+                        repo.insertEvent(
+                            SnoreEventEntity(
+                                sessionId = sessionId,
+                                startTimeMs = start,
+                                endTimeMs = end,
+                                durationMs = end - start,
+                                peakLowRms = peakLow,
+                                score = null,           // 你也可以存 peakScore（这里简化）
+                                audioPath = out.absolutePath
+                            )
+                        )
+                    }
+                }
+            }
+
+            // stop
+            scorer.close()
+            src.stop()
+        }
+    }
+
+    private fun stopWork() {
+        job?.cancel()
+        job = null
+
+        val app = application as SnoreApp
+        val repo = app.graph.repo
+        val sid = sessionId
+        if (sid != 0L) {
+            scope.launch(Dispatchers.IO) {
+                repo.endSession(sid, System.currentTimeMillis())
+            }
+        }
+
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopWork()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startForegroundCompat(notification: android.app.Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                Notif.NOTIF_ID,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(Notif.NOTIF_ID, notification)
+        }
+    }
+}
+```
+
+> 麦克风类型前台服务的 manifest/type/权限与限制见官方说明。([Android Developers][1])
+
+---
+
+# 11) UI：Compose + 底部导航 + 4 个页面
+
+## 11.1 ui/Nav.kt
+
+```kotlin
+package com.example.snoredetector.ui
+
+sealed class Dest(val route: String, val title: String) {
+    data object Home : Dest("home", "首页")
+    data object Events : Dest("events", "事件")
+    data object Charts : Dest("charts", "图表")
+    data object Settings : Dest("settings", "设置")
+}
+```
+
+---
+
+## 11.2 ui/player/AudioPlayer.kt（MediaPlayer 回放）
+
+```kotlin
+package com.example.snoredetector.ui.player
+
+import android.media.MediaPlayer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+
+data class PlayerState(
+    val playingPath: String? = null
+)
+
+class AudioPlayer {
+    private var mp: MediaPlayer? = null
+    private val _state = MutableStateFlow(PlayerState())
+    val state = _state.asStateFlow()
+
+    fun play(path: String) {
+        stop()
+        val f = File(path)
+        if (!f.exists()) return
+
+        mp = MediaPlayer().apply {
+            setDataSource(path)
+            setOnCompletionListener { stop() }
+            prepare()
+            start()
+        }
+        _state.value = PlayerState(playingPath = path)
+    }
+
+    fun stop() {
+        runCatching { mp?.stop() }
+        runCatching { mp?.release() }
+        mp = null
+        _state.value = PlayerState(playingPath = null)
+    }
+}
+```
+
+---
+
+## 11.3 ui/MainActivity.kt（权限 + 启动导航）
+
+```kotlin
+package com.example.snoredetector.ui
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.setContent
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.navigation.compose.*
+import com.example.snoredetector.SnoreApp
+import com.example.snoredetector.service.SnoreService
+import com.example.snoredetector.ui.screens.*
+import com.example.snoredetector.ui.player.AudioPlayer
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { SnoreRoot() }
+    }
+}
+
+@Composable
+private fun SnoreRoot() {
+    val ctx = LocalContext.current
+    val app = ctx.applicationContext as SnoreApp
+    val nav = rememberNavController()
+    val player = remember { AudioPlayer() }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { /* 结果在 HomeScreen 里处理也行，这里简单忽略 */ }
+
+    fun requestBasicPermissions() {
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms += Manifest.permission.POST_NOTIFICATIONS
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    MaterialTheme {
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    val current = nav.currentBackStackEntryAsState().value?.destination?.route
+                    listOf(Dest.Home, Dest.Events, Dest.Charts, Dest.Settings).forEach { d ->
+                        NavigationBarItem(
+                            selected = current == d.route,
+                            onClick = { nav.navigate(d.route) { launchSingleTop = true } },
+                            label = { Text(d.title) },
+                            icon = {}
+                        )
+                    }
+                }
+            }
+        ) { pad ->
+            NavHost(
+                navController = nav,
+                startDestination = Dest.Home.route
+            ) {
+                composable(Dest.Home.route) {
+                    HomeScreen(
+                        modifier = androidx.compose.ui.Modifier.padding(pad),
+                        graph = app.graph,
+                        onRequestPermissions = { requestBasicPermissions() },
+                        onStart = {
+                            val i = Intent(ctx, SnoreService::class.java).apply { action = SnoreService.ACTION_START }
+                            ContextCompat.startForegroundService(ctx, i)
+                        },
+                        onStop = {
+                            val i = Intent(ctx, SnoreService::class.java).apply { action = SnoreService.ACTION_STOP }
+                            ctx.startService(i)
+                        }
+                    )
+                }
+                composable(Dest.Events.route) {
+                    EventsScreen(
+                        modifier = androidx.compose.ui.Modifier.padding(pad),
+                        graph = app.graph,
+                        player = player
+                    )
+                }
+                composable(Dest.Charts.route) {
+                    ChartsScreen(
+                        modifier = androidx.compose.ui.Modifier.padding(pad),
+                        graph = app.graph
+                    )
+                }
+                composable(Dest.Settings.route) {
+                    SettingsScreen(
+                        modifier = androidx.compose.ui.Modifier.padding(pad),
+                        graph = app.graph
+                    )
+                }
+            }
+        }
+    }
+}
+```
+
+---
+
+# 12) 四个页面
+
+## 12.1 ui/screens/HomeScreen.kt
+
+```kotlin
+package com.example.snoredetector.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.snoredetector.AppGraph
+import com.example.snoredetector.data.db.SleepSessionEntity
+import kotlinx.coroutines.flow.collectLatest
+import java.text.SimpleDateFormat
+import java.util.*
+
+@Composable
+fun HomeScreen(
+    modifier: Modifier,
+    graph: AppGraph,
+    onRequestPermissions: () -> Unit,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var latestSession by remember { mutableStateOf<SleepSessionEntity?>(null) }
+
+    LaunchedEffect(Unit) {
+        graph.repo.latestSessionFlow().collectLatest { latestSession = it }
+    }
+
+    val audioGranted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    Column(modifier.fillMaxSize().padding(16.dp)) {
+        Text("鼾声检测", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(12.dp))
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Text("隐私提示：默认仅本地处理。是否保存“鼾声片段”可在设置中关闭。")
+                Text("启动后会显示前台服务通知。")
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = {
+                if (!audioGranted) onRequestPermissions()
+                else onStart()
+            }) { Text("开始检测") }
+
+            OutlinedButton(onClick = { onStop() }) { Text("停止") }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Text("麦克风权限：${if (audioGranted) "已授予" else "未授予"}")
+
+        Spacer(Modifier.height(12.dp))
+        Divider()
+        Spacer(Modifier.height(12.dp))
+
+        Text("最近一次会话：")
+        if (latestSession == null) {
+            Text("暂无")
+        } else {
+            Text("开始：${fmt(latestSession!!.startTimeMs)}")
+            Text("结束：${latestSession!!.endTimeMs?.let { fmt(it) } ?: "进行中"}")
+            Text("SessionId：${latestSession!!.id}")
+        }
+    }
+}
+
+private fun fmt(ms: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(ms))
+```
+
+---
+
+## 12.2 ui/screens/EventsScreen.kt（列表 + 回放）
+
+```kotlin
+package com.example.snoredetector.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.example.snoredetector.AppGraph
+import com.example.snoredetector.data.db.SnoreEventEntity
+import com.example.snoredetector.ui.player.AudioPlayer
+import kotlinx.coroutines.flow.collectLatest
+import java.text.SimpleDateFormat
+import java.util.*
+
+@Composable
+fun EventsScreen(
+    modifier: Modifier,
+    graph: AppGraph,
+    player: AudioPlayer
+) {
+    var events by remember { mutableStateOf<List<SnoreEventEntity>>(emptyList()) }
+    val playerState by player.state.collectAsState()
+
+    LaunchedEffect(Unit) {
+        graph.repo.latestEventsFlow(200).collectLatest { events = it }
+    }
+
+    Column(modifier.fillMaxSize().padding(16.dp)) {
+        Text("事件列表", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(12.dp))
+
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(events) { e ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("${fmt(e.startTimeMs)} → ${fmt(e.endTimeMs)}")
+                        Text("持续：${e.durationMs}ms | peakLowRms=${"%.4f".format(e.peakLowRms)}")
+
+                        if (e.audioPath != null) {
+                            val isPlaying = playerState.playingPath == e.audioPath
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = {
+                                    if (isPlaying) player.stop() else player.play(e.audioPath)
+                                }) {
+                                    Text(if (isPlaying) "停止回放" else "回放片段")
+                                }
+                                OutlinedButton(onClick = { /* 你可加分享 */ }) {
+                                    Text("（可扩展：分享）")
+                                }
+                            }
+                        } else {
+                            Spacer(Modifier.height(6.dp))
+                            Text("未保存音频片段（可在设置开启）", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun fmt(ms: Long): String =
+    SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(ms))
+```
+
+---
+
+## 12.3 ui/screens/ChartsScreen.kt（Canvas 简易图表）
+
+```kotlin
+package com.example.snoredetector.ui.screens
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.dp
+import com.example.snoredetector.AppGraph
+import com.example.snoredetector.data.db.DayStat
+import com.example.snoredetector.data.db.HourStat
+import kotlinx.coroutines.flow.collectLatest
+import java.util.concurrent.TimeUnit
+
+@Composable
+fun ChartsScreen(
+    modifier: Modifier,
+    graph: AppGraph
+) {
+    var latestSessionId by remember { mutableStateOf<Long?>(null) }
+    var hourStats by remember { mutableStateOf<List<HourStat>>(emptyList()) }
+    var dayStats by remember { mutableStateOf<List<DayStat>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        graph.repo.latestSessionFlow().collectLatest { s ->
+            latestSessionId = s?.id
+        }
+    }
+
+    LaunchedEffect(latestSessionId) {
+        val sid = latestSessionId ?: return@LaunchedEffect
+        graph.repo.hourStatsForSessionFlow(sid).collectLatest { hourStats = it }
+    }
+
+    LaunchedEffect(Unit) {
+        val now = System.currentTimeMillis()
+        val from = now - TimeUnit.DAYS.toMillis(6)
+        graph.repo.dayStatsBetweenFlow(from, now).collectLatest { dayStats = it }
+    }
+
+    Column(modifier.fillMaxSize().padding(16.dp)) {
+        Text("图表", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(12.dp))
+
+        Text("本次会话按小时分布")
+        Spacer(Modifier.height(8.dp))
+        BarChart(hourStats.map { it.hour.toString() to it.count }, Modifier.height(160.dp).fillMaxWidth())
+
+        Spacer(Modifier.height(16.dp))
+        Divider()
+        Spacer(Modifier.height(16.dp))
+
+        Text("近7天趋势（按天次数）")
+        Spacer(Modifier.height(8.dp))
+        BarChart(dayStats.map { it.date.substring(5) to it.count }, Modifier.height(160.dp).fillMaxWidth())
+    }
+}
+
+@Composable
+private fun BarChart(
+    data: List<Pair<String, Int>>,
+    modifier: Modifier
+) {
+    val maxV = (data.maxOfOrNull { it.second } ?: 1).coerceAtLeast(1)
+    Canvas(modifier) {
+        if (data.isEmpty()) return@Canvas
+        val w = size.width
+        val h = size.height
+        val barW = w / data.size
+        for ((i, pair) in data.withIndex()) {
+            val v = pair.second
+            val bh = (v.toFloat() / maxV) * (h * 0.9f)
+            val x = i * barW + barW * 0.15f
+            drawLine(
+                start = Offset(x, h),
+                end = Offset(x, h - bh),
+                strokeWidth = barW * 0.5f
+            )
+        }
+    }
+}
+```
+
+---
+
+## 12.4 ui/screens/SettingsScreen.kt（模式/灵敏度/保存片段等）
+
+```kotlin
+package com.example.snoredetector.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.example.snoredetector.AppGraph
+import com.example.snoredetector.data.DetectionMode
+import com.example.snoredetector.data.DetectorSettings
+import kotlinx.coroutines.launch
+
+@Composable
+fun SettingsScreen(
+    modifier: Modifier,
+    graph: AppGraph
+) {
+    val scope = rememberCoroutineScope()
+    var s by remember { mutableStateOf(DetectorSettings()) }
+
+    LaunchedEffect(Unit) {
+        graph.settingsStore.settingsFlow.collect { s = it }
+    }
+
+    Column(modifier.fillMaxSize().padding(16.dp)) {
+        Text("设置", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(12.dp))
+
+        Text("检测模式")
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilterChip(
+                selected = s.mode == DetectionMode.RULE,
+                onClick = { scope.launch { graph.settingsStore.updateMode(DetectionMode.RULE) } },
+                label = { Text("规则") }
+            )
+            FilterChip(
+                selected = s.mode == DetectionMode.TFLITE,
+                onClick = { scope.launch { graph.settingsStore.updateMode(DetectionMode.TFLITE) } },
+                label = { Text("TFLite") }
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        Text("灵敏度：${"%.2f".format(s.sensitivity)}")
+        Slider(
+            value = s.sensitivity,
+            onValueChange = { v -> scope.launch { graph.settingsStore.updateSensitivity(v) } }
+        )
+
+        Spacer(Modifier.height(16.dp))
+
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("保存鼾声片段（WAV）", Modifier.weight(1f))
+            Switch(
+                checked = s.saveClips,
+                onCheckedChange = { v -> scope.launch { graph.settingsStore.updateSaveClips(v) } }
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        Text("前置缓冲 pre-roll：${s.preRollSec}s")
+        Slider(
+            value = s.preRollSec.toFloat(),
+            valueRange = 0f..6f,
+            steps = 5,
+            onValueChange = { v -> scope.launch { graph.settingsStore.updatePreRoll(v.toInt()) } }
+        )
+
+        Text("后置缓冲 post-roll：${s.postRollSec}s")
+        Slider(
+            value = s.postRollSec.toFloat(),
+            valueRange = 0f..6f,
+            steps = 5,
+            onValueChange = { v -> scope.launch { graph.settingsStore.updatePostRoll(v.toInt()) } }
+        )
+
+        Spacer(Modifier.height(16.dp))
+
+        Text("TFLite 阈值：${"%.2f".format(s.tfliteThreshold)}")
+        Slider(
+            value = s.tfliteThreshold,
+            onValueChange = { v -> scope.launch { graph.settingsStore.updateTfliteThreshold(v) } }
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Divider()
+        Spacer(Modifier.height(12.dp))
+
+        Text("提示：TFLite 模型文件放到 assets/snore_model.tflite。没有模型会自动无法启用。")
+        Text("提示：如果误报多，降低灵敏度或切换到 TFLite。")
+    }
+}
+```
+
+---
+
+# 13) 如何运行与验证
+
+1. 安装到真机（模拟器效果差）
+2. 打开 App → 首页 → **开始检测**
+3. 通知栏应出现“鼾声检测运行中”
+4. 用嘴模拟“呼噜”或播放鼾声音频，事件页应该出现记录
+5. 如果开启“保存片段”，事件卡片会出现“回放片段”按钮
+
+---
+
+# 14) 常见坑位（你遇到我可以按你的报错精准改）
+
+* **Android 14+ 前台服务启动异常**：检查 manifest 的 `foregroundServiceType="microphone"` 与权限是否齐全。([Android Developers][1])
+* **Android 13+ 通知不显示**：需要请求 `POST_NOTIFICATIONS`；官方说明此权限是运行时权限。([Android Developers][2])
+* **TFLite 没生效**：确认 `assets/snore_model.tflite` 存在，并设置 `noCompress "tflite"`。([TensorFlow][3])
+
+---
+
+如果你想把 **TFLite 输入改为 log-mel 频谱（更靠谱）**、或者希望我给你加上：
+
+* “睡眠开始/结束按钮自动生成 session 报告”
+* “导出 CSV / 分享报告”
+* “自动忽略说话/咳嗽/门响的误报”
+  我也可以在你这套工程上继续直接给增量代码（不用你再描述需求）。
+
+[1]: https://developer.android.google.cn/develop/background-work/services/fgs/service-types?hl=zh-cn "https://developer.android.google.cn/develop/background-work/services/fgs/service-types?hl=zh-cn"
+[2]: https://developer.android.google.cn/develop/ui/views/notifications/notification-permission?hl=zh-cn "https://developer.android.google.cn/develop/ui/views/notifications/notification-permission?hl=zh-cn"
+[3]: https://tensorflow.google.cn/lite/inference_with_metadata/lite_support?hl=zh-cn "https://tensorflow.google.cn/lite/inference_with_metadata/lite_support?hl=zh-cn"
